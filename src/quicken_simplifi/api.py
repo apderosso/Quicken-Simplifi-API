@@ -83,6 +83,18 @@ class SimplifiAPI:
             await self._playwright.stop()
         logger.info("Browser closed")
 
+    async def _get_signin_frame(self) -> Optional[Any]:
+        """
+        Get the signin.quicken.com iframe.
+
+        Returns:
+            Frame object if found, None otherwise
+        """
+        for frame in self.page.frames:
+            if 'signin.quicken.com' in frame.url:
+                return frame
+        return None
+
     async def login(self, email: str, password: str, two_factor_code: Optional[str] = None) -> bool:
         """
         Login to Quicken Simplifi.
@@ -104,84 +116,78 @@ class SimplifiAPI:
             # Navigate to login page
             await self.page.goto(self.LOGIN_URL, wait_until='networkidle')
 
-            # Wait for page to fully load
-            await asyncio.sleep(3)
-
-            # The login form is in an iframe from signin.quicken.com
-            # Find the signin iframe
-            signin_frame = None
-            for frame in self.page.frames:
-                if 'signin.quicken.com' in frame.url:
-                    signin_frame = frame
-                    logger.info(f"Found signin iframe: {frame.url}")
-                    break
+            # Wait for iframe to load and get it
+            await asyncio.sleep(1)  # Brief wait for iframe to initialize
+            signin_frame = await self._get_signin_frame()
 
             if not signin_frame:
                 logger.error("Could not find signin iframe")
                 return False
 
-            # Step 1: Enter email
-            # Wait for email input to be visible in the iframe
-            await signin_frame.wait_for_selector('input[name="username"]', timeout=10000)
+            logger.info(f"Found signin iframe: {signin_frame.url}")
 
-            # Fill in email
-            await signin_frame.fill('input[name="username"]', email)
+            # Step 1: Enter email
+            # Wait for email input to be ready and visible
+            email_input = await signin_frame.wait_for_selector(
+                'input[name="username"]',
+                state='visible',
+                timeout=10000
+            )
+
+            # Type email as soon as field is ready
+            await email_input.fill(email)
             logger.info("Email entered")
 
-            # Click Continue/Submit button
-            buttons = await signin_frame.query_selector_all('button')
-            if buttons:
-                # Usually the first button is the submit button
-                await buttons[0].click()
-                logger.info("Clicked Continue button")
-            else:
-                await signin_frame.press('input[name="username"]', 'Enter')
-
-            # Wait for password page to load
-            await asyncio.sleep(3)
+            # Wait for and click the continue button
+            continue_button = await signin_frame.wait_for_selector(
+                'button[type="submit"]',
+                state='visible',
+                timeout=5000
+            )
+            await continue_button.click()
+            logger.info("Clicked Continue button")
 
             # Step 2: Enter password
-            # Find the new signin frame (may have refreshed)
-            signin_frame = None
-            for frame in self.page.frames:
-                if 'signin.quicken.com' in frame.url:
-                    signin_frame = frame
-                    break
-
+            # Wait for password field to appear (indicates email was accepted)
+            signin_frame = await self._get_signin_frame()
             if not signin_frame:
-                logger.error("Could not find signin iframe after email submission")
+                logger.error("Lost signin iframe after email submission")
                 return False
 
-            # Wait for password input to appear
-            await signin_frame.wait_for_selector('input[type="password"]', timeout=10000)
+            password_input = await signin_frame.wait_for_selector(
+                'input[type="password"]',
+                state='visible',
+                timeout=10000
+            )
 
-            await signin_frame.fill('input[type="password"]', password)
+            # Type password as soon as field is ready
+            await password_input.fill(password)
             logger.info("Password entered")
 
-            # Submit the password form
-            buttons = await signin_frame.query_selector_all('button')
-            if buttons:
-                await buttons[0].click()
-                logger.info("Clicked submit button")
-            else:
-                await signin_frame.press('input[type="password"]', 'Enter')
+            # Wait for and click submit button
+            submit_button = await signin_frame.wait_for_selector(
+                'button[type="submit"]',
+                state='visible',
+                timeout=5000
+            )
+            await submit_button.click()
+            logger.info("Clicked submit button")
 
-            # Wait for 2FA or dashboard to load
-            logger.info("Waiting for response...")
-            await asyncio.sleep(5)
+            # Wait for navigation or 2FA prompt
+            await asyncio.sleep(2)
 
             # Step 3: Check if 2FA is required
-            # Find signin frame again
-            signin_frame = None
-            for frame in self.page.frames:
-                if 'signin.quicken.com' in frame.url:
-                    signin_frame = frame
-                    break
+            signin_frame = await self._get_signin_frame()
 
             if signin_frame:
-                # Check if there's a 2FA code input
+                # Check if there's a 2FA code input by waiting briefly
                 try:
-                    code_input = await signin_frame.query_selector('input[type="text"]')
+                    code_input = await signin_frame.wait_for_selector(
+                        'input[type="text"]',
+                        state='visible',
+                        timeout=3000
+                    )
+
                     if code_input:
                         logger.info("2FA verification required")
 
@@ -196,25 +202,32 @@ class SimplifiAPI:
                             print("A verification code has been sent to your phone.")
                             code = input("Enter the 6-digit code: ").strip()
 
-                        # Enter the 2FA code
-                        await signin_frame.fill('input[type="text"]', code)
+                        # Enter the 2FA code as soon as possible
+                        await code_input.fill(code)
                         logger.info("2FA code entered")
 
                         # Submit the code
-                        submit_buttons = await signin_frame.query_selector_all('button')
-                        if submit_buttons:
-                            await submit_buttons[0].click()
-                            logger.info("Clicked submit button for 2FA")
+                        submit_button = await signin_frame.wait_for_selector(
+                            'button[type="submit"]',
+                            state='visible',
+                            timeout=5000
+                        )
+                        await submit_button.click()
+                        logger.info("Clicked submit button for 2FA")
 
                         # Wait for dashboard to load
-                        await asyncio.sleep(5)
-                except Exception as e:
-                    logger.info(f"No 2FA required or already past 2FA: {e}")
+                        await self.page.wait_for_url(
+                            lambda url: 'app.simplifimoney.com' in url or 'login' not in url.lower(),
+                            timeout=10000
+                        )
 
-            # Check if we're logged in by looking at URL
+                except Exception as e:
+                    logger.info(f"No 2FA required or already redirected: {e}")
+
+            # Verify login success by checking URL
             current_url = self.page.url
 
-            if 'login' not in current_url.lower() or 'app.simplifimoney.com' in current_url:
+            if 'app.simplifimoney.com' in current_url or 'login' not in current_url.lower():
                 logger.info(f"Login successful - current URL: {current_url}")
                 return True
             else:
